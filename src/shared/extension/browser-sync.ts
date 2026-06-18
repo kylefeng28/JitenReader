@@ -1,188 +1,103 @@
 /**
  * Browser sync using chrome.storage.sync.
  *
- * Stores all local settings in sync storage under chunked keys, with per-key
- * timestamps to enable last-write-wins merging across devices.
- *
- * Sync storage layout:
- *   __sync_meta__      → JSON: { lastSynced: number, keyTimestamps: Record<string, number> }
- *   __sync_chunk_0__   → JSON: first portion of { [localKey]: value } pairs
- *   __sync_chunk_N__   → JSON: subsequent chunks (each ≤ CHUNK_SIZE bytes)
+ * Stores all local settings as a single JSON value alongside a per-key
+ * timestamp map for last-write-wins merging across devices.
  */
 
-const META_KEY = '__sync_meta__';
-const CHUNK_PREFIX = '__sync_chunk_';
+const SYNC_KEY = '__sync__';
 const LAST_SYNC_LOCAL_KEY = '__last_sync_time__';
-const CHUNK_SIZE = 7500; // bytes, safely under chrome.storage.sync's 8KB per-item limit
 
-interface SyncMeta {
-  lastSynced: number;
+interface SyncPayload {
+  data: Record<string, string>;
   keyTimestamps: Record<string, number>;
+  lastSynced: number;
 }
 
-async function getLocalData(): Promise<Record<string, string>> {
-  return await chrome.storage.local.get();
-}
+async function getSyncPayload(): Promise<SyncPayload | null> {
+  const result = await chrome.storage.sync.get(SYNC_KEY);
 
-async function getSyncMeta(): Promise<SyncMeta | null> {
-  const result = await chrome.storage.sync.get(META_KEY);
-
-  if (!result[META_KEY]) {
+  if (!result[SYNC_KEY]) {
     return null;
   }
 
   try {
-    return JSON.parse(result[META_KEY] as string) as SyncMeta;
+    return JSON.parse(result[SYNC_KEY] as string) as SyncPayload;
   } catch {
     return null;
   }
 }
 
-async function getSyncData(): Promise<Record<string, string>> {
-  // Find all chunk keys
-  const allSyncKeys = await chrome.storage.sync.get(null);
-  const chunkKeys = Object.keys(allSyncKeys)
-    .filter((k) => k.startsWith(CHUNK_PREFIX))
-    .sort();
-
-  const merged: Record<string, string> = {};
-
-  for (const key of chunkKeys) {
-    try {
-      const chunk = JSON.parse(allSyncKeys[key] as string) as Record<string, string>;
-
-      Object.assign(merged, chunk);
-    } catch {
-      // skip corrupt chunk
-    }
-  }
-
-  return merged;
-}
-
-function chunkObject(data: Record<string, string>): string[] {
-  const chunks: string[] = [];
-  let current: Record<string, string> = {};
-  let currentSize = 2; // '{}'
-
-  for (const [key, value] of Object.entries(data)) {
-    const entry = `${JSON.stringify(key)}:${JSON.stringify(value)},`;
-    const entrySize = entry.length;
-
-    if (currentSize + entrySize > CHUNK_SIZE && Object.keys(current).length > 0) {
-      chunks.push(JSON.stringify(current));
-      current = {};
-      currentSize = 2;
-    }
-
-    current[key] = value;
-    currentSize += entrySize;
-  }
-
-  if (Object.keys(current).length > 0) {
-    chunks.push(JSON.stringify(current));
-  }
-
-  return chunks;
-}
-
-async function clearSyncChunks(): Promise<void> {
-  const allSyncKeys = await chrome.storage.sync.get(null);
-  const oldChunkKeys = Object.keys(allSyncKeys).filter((k) => k.startsWith(CHUNK_PREFIX));
-
-  if (oldChunkKeys.length > 0) {
-    await chrome.storage.sync.remove(oldChunkKeys);
-  }
-}
-
 /** Push local storage to sync. */
 export async function pushToSync(): Promise<void> {
-  const localData = await getLocalData();
+  const localData = await chrome.storage.local.get();
   const now = Date.now();
 
-  // Build per-key timestamps: keep existing sync timestamps, update only changed keys
-  const existingMeta = await getSyncMeta();
-  const existingSyncData = existingMeta ? await getSyncData() : {};
-  const keyTimestamps: Record<string, number> = existingMeta?.keyTimestamps ?? {};
+  const existing = await getSyncPayload();
+  const keyTimestamps: Record<string, number> = existing?.keyTimestamps ?? {};
 
   for (const key of Object.keys(localData)) {
-    if (existingSyncData[key] !== localData[key]) {
+    if (existing?.data[key] !== localData[key]) {
       keyTimestamps[key] = now;
     }
   }
 
-  // Remove timestamps for keys no longer in local
+  // Remove timestamps for deleted keys
   for (const key of Object.keys(keyTimestamps)) {
     if (!(key in localData)) {
       delete keyTimestamps[key];
     }
   }
 
-  const meta: SyncMeta = { lastSynced: now, keyTimestamps };
-  const chunks = chunkObject(localData);
+  const payload: SyncPayload = { data: localData, keyTimestamps, lastSynced: now };
 
-  await clearSyncChunks();
-
-  const toWrite: Record<string, string> = {
-    [META_KEY]: JSON.stringify(meta),
-  };
-
-  chunks.forEach((chunk, i) => {
-    toWrite[`${CHUNK_PREFIX}${i}__`] = chunk;
-  });
-
-  await chrome.storage.sync.set(toWrite);
+  await chrome.storage.sync.set({ [SYNC_KEY]: JSON.stringify(payload) });
   await chrome.storage.local.set({ [LAST_SYNC_LOCAL_KEY]: String(now) });
 }
 
 /** Pull from sync and merge into local using last-write-wins per key. */
 export async function pullFromSync(): Promise<boolean> {
-  const syncMeta = await getSyncMeta();
+  const sync = await getSyncPayload();
 
-  if (!syncMeta) {
+  if (!sync) {
     return false;
   }
 
-  const syncData = await getSyncData();
-  const localData = await getLocalData();
-  const now = Date.now();
-
   // Per-key timestamps for local: use the last sync time as a baseline,
   // meaning any local key that hasn't changed since last sync is treated as older.
+  const localData = await chrome.storage.local.get();
   const lastLocalSync = localData[LAST_SYNC_LOCAL_KEY]
     ? parseInt(localData[LAST_SYNC_LOCAL_KEY], 10)
     : 0;
 
-  const merged: Record<string, string> = { ...localData };
-  let changed = false;
+  const updates: Record<string, string> = {};
 
-  for (const [key, syncValue] of Object.entries(syncData)) {
+  for (const [key, syncValue] of Object.entries(sync.data)) {
     if (key === LAST_SYNC_LOCAL_KEY) {
       continue;
     }
 
-    const syncTimestamp = syncMeta.keyTimestamps[key] ?? syncMeta.lastSynced;
     // If sync key is newer than our last sync, prefer sync value
     const localValue = localData[key];
+    const syncTimestamp = sync.keyTimestamps[key] ?? sync.lastSynced;
 
-    if (syncTimestamp > lastLocalSync || localValue === undefined) {
-      if (localValue !== syncValue) {
-        merged[key] = syncValue;
-        changed = true;
+    if (syncTimestamp > lastLocalSync || !(key in localData)) {
+      if (localData[key] !== syncValue) {
+        updates[key] = syncValue;
       }
     }
   }
 
-  if (changed) {
-    await chrome.storage.local.set(merged);
+  if (Object.keys(updates).length > 0) {
+    await chrome.storage.local.set(updates);
   }
 
-  await chrome.storage.local.set({ [LAST_SYNC_LOCAL_KEY]: String(now) });
+  await chrome.storage.local.set({ [LAST_SYNC_LOCAL_KEY]: String(Date.now()) });
 
-  return changed;
+  return Object.keys(updates).length > 0;
 }
 
-/** Full bidirectional sync: merge remote into local, then push merged result. */
+/** Bidirectional sync: pull remote changes, then push merged result. */
 export async function syncBrowser(): Promise<void> {
   await pullFromSync();
   await pushToSync();
