@@ -7,6 +7,7 @@ import { displayToast } from '@shared/dom/display-toast';
 import { findElement } from '@shared/dom/find-element';
 import { withElement } from '@shared/dom/with-element';
 import { withElements } from '@shared/dom/with-elements';
+import { getLastSyncTime, syncBrowser } from '@shared/extension/browser-sync';
 import { fetchStudyDecks } from '@shared/jiten/fetch-study-decks';
 import { ping } from '@shared/jiten/ping';
 import { ConfigurationUpdatedCommand } from '@shared/messages/broadcast/configuration-updated.command';
@@ -802,5 +803,103 @@ async function validateJitenApiKey(value: string): Promise<boolean> {
 
   return isValid;
 }
+
+//#endregion
+
+//#region Browser Sync
+
+const BROWSER_SYNC_KEY = '__browser_sync_enabled__';
+
+const updateLastSyncDisplay = async (): Promise<void> => {
+  const lastSyncTimeEl = document.getElementById('lastSyncTime');
+
+  if (!lastSyncTimeEl) {
+    return;
+  }
+
+  const ts = await getLastSyncTime();
+
+  lastSyncTimeEl.textContent = ts ? new Date(ts).toLocaleString() : 'Never';
+};
+
+const setSyncDetailsVisible = (visible: boolean): void => {
+  const el = document.getElementById('syncDetails');
+
+  if (el) {
+    el.style.display = visible ? '' : 'none';
+  }
+};
+
+withElement('#browserSync', (checkbox: HTMLInputElement) => {
+  void chrome.storage.local.get(BROWSER_SYNC_KEY).then((result) => {
+    const enabled = result[BROWSER_SYNC_KEY] === 'true';
+
+    checkbox.checked = enabled;
+    setSyncDetailsVisible(enabled);
+
+    if (enabled) {
+      void updateLastSyncDisplay();
+    }
+  });
+
+  checkbox.addEventListener('change', () => {
+    void chrome.storage.local.set({ [BROWSER_SYNC_KEY]: String(checkbox.checked) });
+    setSyncDetailsVisible(checkbox.checked);
+
+    if (checkbox.checked) {
+      void syncBrowser().then(() => {
+        void updateLastSyncDisplay();
+        displayToast('success', 'Browser sync enabled and synced', undefined, true);
+      });
+    }
+  });
+});
+
+withElement('#forceSync', (button: HTMLInputElement) => {
+  button.onclick = (): void => {
+    button.disabled = true;
+
+    void syncBrowser()
+      .then(() => {
+        void updateLastSyncDisplay();
+        displayToast('success', 'Sync complete', undefined, true);
+
+        // Reload settings to reflect any pulled changes
+        const activeProfileId = getActiveProfileId();
+
+        void activeProfileId.then((id) => {
+          new ProfileSwitchedCommand(id).send();
+          configurationUpdatedCommand.send();
+          window.location.reload();
+        });
+      })
+      .catch(() => {
+        displayToast('error', 'Sync failed', undefined, true);
+      })
+      .finally(() => {
+        button.disabled = false;
+      });
+  };
+});
+
+// Auto-sync on local storage changes when sync is enabled
+chrome.storage.local.onChanged.addListener((changes) => {
+  // Don't re-trigger on the sync timestamp key itself
+  const nonSyncKeys = Object.keys(changes).filter(
+    (k) => k !== '__last_sync_time__' && k !== BROWSER_SYNC_KEY,
+  );
+
+  if (nonSyncKeys.length === 0) {
+    return;
+  }
+
+  void chrome.storage.local.get(BROWSER_SYNC_KEY).then((result) => {
+    if (result[BROWSER_SYNC_KEY] !== 'true') {
+      return;
+    }
+
+    void syncBrowser().then(() => void updateLastSyncDisplay());
+  });
+});
 
 //#endregion
