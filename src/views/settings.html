@@ -26,7 +26,7 @@
     <nav id="settings-toc">
       <a href="#profiles">Profiles</a>
       <a href="#jiten-integration">Jiten Integration</a>
-      <a href="#export">Import / Export</a>
+      <a href="#export">Import / Export / Sync</a>
       <a href="#theme">Appearance</a>
       <a href="#text-highlighting" data-show="jitenApiKey">Text Highlighting</a>
       <a href="#popup" data-show="jitenApiKey">Popup</a>
@@ -133,7 +133,7 @@
       </div>
 
       <div id="export" class="section">
-        <h6>Import / Export</h6>
+        <h6>Import / Export / Sync</h6>
 
         <div class="checkbox" data-show="jitenApiKey">
           <input type="checkbox" id="exportApiKey" internal />
@@ -166,6 +166,32 @@
             </div>
           </div>
         </div>
+
+        <div class="form-box-parent">
+          <div class="form-box">
+            <div>
+              <div class="checkbox">
+                <input type="checkbox" id="browserSync" internal />
+                <label for="browserSync">Enable browser sync (Chrome/Firefox sync)</label>
+              </div>
+            </div>
+
+            <p style="opacity: 0.8">
+              Last synced: <span id="lastSyncTime"></span>
+            </p>
+
+            <div>
+              <input
+                type="button"
+                id="forceSync"
+                class="button outline small"
+                value="Force sync"
+              />
+            </div>
+
+          </div>
+        </div>
+
       </div>
 
       <div id="theme" class="section">
